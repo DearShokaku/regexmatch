@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 
 interface RegexPattern {
   name: string
@@ -19,6 +19,9 @@ interface MatchResult {
   index: number
   groups: MatchGroup[]
 }
+
+const DEBOUNCE_DELAY = 300
+const TIMEOUT_MS = 5000
 
 const regexPattern = ref('')
 const testText = ref('')
@@ -95,103 +98,114 @@ const regexError = ref<string | null>(null)
 const matchResults = ref<MatchResult[]>([])
 const performanceTime = ref<number>(0)
 const totalMatches = ref<number>(0)
+const isProcessing = ref(false)
+const isTimedOut = ref(false)
 
-const executeRegex = () => {
-  regexError.value = null
-  matchResults.value = []
-  totalMatches.value = 0
-  performanceTime.value = 0
+let debounceTimer: number | null = null
+let regexWorker: Worker | null = null
+let currentRequestId: string | null = null
+
+function generateRequestId(): string {
+  return `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
+}
+
+function debounce(func: () => void, delay: number) {
+  return () => {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer)
+    }
+    debounceTimer = window.setTimeout(func, delay)
+  }
+}
+
+function initWorker() {
+  try {
+    regexWorker = new Worker(new URL('../workers/regexWorker.ts', import.meta.url), {
+      type: 'module'
+    })
+    
+    regexWorker.onmessage = (e: MessageEvent) => {
+      const { id, success, error, results, totalMatches: count, executionTime, timedOut } = e.data
+      
+      if (id !== currentRequestId) {
+        return
+      }
+      
+      isProcessing.value = false
+      
+      if (timedOut) {
+        isTimedOut.value = true
+        regexError.value = error || '正则匹配超时'
+        matchResults.value = []
+        totalMatches.value = 0
+      } else if (!success) {
+        regexError.value = error || '未知错误'
+        matchResults.value = []
+        totalMatches.value = 0
+        isTimedOut.value = false
+      } else {
+        regexError.value = null
+        matchResults.value = results || []
+        totalMatches.value = count || 0
+        performanceTime.value = executionTime || 0
+        isTimedOut.value = false
+      }
+    }
+    
+    regexWorker.onerror = (error) => {
+      console.error('Worker error:', error)
+      isProcessing.value = false
+      regexError.value = 'Worker 内部错误'
+    }
+  } catch (error) {
+    console.error('Failed to create worker:', error)
+    regexError.value = '无法创建 Worker 线程'
+  }
+}
+
+function terminateWorker() {
+  if (regexWorker) {
+    regexWorker.terminate()
+    regexWorker = null
+  }
+  if (debounceTimer !== null) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+}
+
+function executeRegex() {
+  if (!regexWorker) {
+    initWorker()
+    if (!regexWorker) return
+  }
 
   if (!regexPattern.value) {
+    matchResults.value = []
+    totalMatches.value = 0
+    performanceTime.value = 0
+    regexError.value = null
+    isProcessing.value = false
+    isTimedOut.value = false
     return
   }
 
-  try {
-    const startTime = performance.now()
-    
-    const regex = new RegExp(regexPattern.value, flagString.value)
-    const results: MatchResult[] = []
-    let match: RegExpExecArray | null
-    let count = 0
-    
-    if (flags.g) {
-      while ((match = regex.exec(testText.value)) !== null) {
-        count++
-        const groups: MatchGroup[] = []
-        
-        if (match.groups) {
-          for (const [name, value] of Object.entries(match.groups)) {
-            if (value !== undefined) {
-              groups.push({ name, value, index: match.index + match[0].indexOf(value) })
-            }
-          }
-        }
-        
-        for (let i = 1; i < match.length; i++) {
-          if (match[i] !== undefined) {
-            const existingGroup = groups.find(g => g.value === match[i] && g.index === match.index + match[0].indexOf(match[i]))
-            if (!existingGroup) {
-              groups.push({ name: `$${i}`, value: match[i], index: match.index + match[0].indexOf(match[i]) })
-            }
-          }
-        }
-        
-        results.push({
-          fullMatch: match[0],
-          index: match.index,
-          groups
-        })
-        
-        if (match[0].length === 0) {
-          regex.lastIndex++
-        }
-        
-        if (count > 1000) break
-      }
-    } else {
-      match = regex.exec(testText.value)
-      if (match) {
-        count = 1
-        const groups: MatchGroup[] = []
-        
-        if (match.groups) {
-          for (const [name, value] of Object.entries(match.groups)) {
-            if (value !== undefined) {
-              groups.push({ name, value, index: match.index + match[0].indexOf(value) })
-            }
-          }
-        }
-        
-        for (let i = 1; i < match.length; i++) {
-          if (match[i] !== undefined) {
-            const existingGroup = groups.find(g => g.value === match[i] && g.index === match.index + match[0].indexOf(match[i]))
-            if (!existingGroup) {
-              groups.push({ name: `$${i}`, value: match[i], index: match.index + match[0].indexOf(match[i]) })
-            }
-          }
-        }
-        
-        results.push({
-          fullMatch: match[0],
-          index: match.index,
-          groups
-        })
-      }
-    }
-    
-    const endTime = performance.now()
-    performanceTime.value = endTime - startTime
-    matchResults.value = results
-    totalMatches.value = count
-    
-  } catch (error) {
-    if (error instanceof Error) {
-      regexError.value = error.message
-    } else {
-      regexError.value = '正则表达式语法错误'
-    }
-  }
+  isProcessing.value = true
+  regexError.value = null
+  isTimedOut.value = false
+  
+  currentRequestId = generateRequestId()
+  
+  regexWorker.postMessage({
+    id: currentRequestId,
+    pattern: regexPattern.value,
+    flags: flagString.value,
+    text: testText.value,
+    timeout: TIMEOUT_MS
+  })
 }
+
+const debouncedExecuteRegex = debounce(executeRegex, DEBOUNCE_DELAY)
 
 const highlightedText = computed(() => {
   if (!regexPattern.value || regexError.value || matchResults.value.length === 0) {
@@ -239,8 +253,12 @@ const selectPattern = (pattern: RegexPattern) => {
 }
 
 watch([regexPattern, testText, flagString], () => {
-  executeRegex()
-}, { immediate: true })
+  debouncedExecuteRegex()
+})
+
+onUnmounted(() => {
+  terminateWorker()
+})
 </script>
 
 <template>
@@ -252,6 +270,10 @@ watch([regexPattern, testText, flagString], () => {
         <span class="title-suffix">/</span>
       </h1>
       <p class="app-subtitle">正则表达式在线测试工具</p>
+      <div v-if="isProcessing" class="processing-indicator">
+        <span class="spinner"></span>
+        <span>正在匹配中...</span>
+      </div>
     </header>
 
     <div class="main-container">
@@ -325,9 +347,12 @@ watch([regexPattern, testText, flagString], () => {
             </div>
           </div>
 
-          <div v-if="regexError" class="error-message">
-            <span class="error-icon">⚠</span>
+          <div v-if="regexError" class="error-message" :class="{ 'timeout-error': isTimedOut }">
+            <span class="error-icon">{{ isTimedOut ? 'T' : '!' }}</span>
             {{ regexError }}
+            <span v-if="isTimedOut" class="timeout-hint">
+              (超时限制: {{ TIMEOUT_MS / 1000 }}秒)
+            </span>
           </div>
         </div>
 
@@ -404,7 +429,7 @@ watch([regexPattern, testText, flagString], () => {
             </div>
           </div>
 
-          <div v-else-if="!regexError && regexPattern" class="no-matches">
+          <div v-else-if="!regexError && regexPattern && !isProcessing" class="no-matches">
             没有找到匹配项
           </div>
         </div>
@@ -426,6 +451,33 @@ watch([regexPattern, testText, flagString], () => {
   padding: 2rem 1rem;
   border-bottom: 1px solid rgba(0, 255, 136, 0.2);
   background: rgba(0, 0, 0, 0.3);
+  position: relative;
+}
+
+.processing-indicator {
+  position: absolute;
+  top: 50%;
+  right: 2rem;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: #00d4ff;
+  font-size: 0.9rem;
+}
+
+.spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(0, 212, 255, 0.3);
+  border-top: 2px solid #00d4ff;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
 }
 
 .app-title {
@@ -643,6 +695,18 @@ watch([regexPattern, testText, flagString], () => {
   border-radius: 4px;
   color: #ff6b6b;
   font-size: 0.85rem;
+  flex-wrap: wrap;
+}
+
+.error-message.timeout-error {
+  background: rgba(255, 193, 7, 0.1);
+  border-color: rgba(255, 193, 7, 0.3);
+  color: #ffc107;
+}
+
+.timeout-hint {
+  color: #666;
+  font-size: 0.8rem;
 }
 
 .error-icon {
@@ -851,6 +915,13 @@ watch([regexPattern, testText, flagString], () => {
 
   .patterns-grid {
     grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  }
+  
+  .processing-indicator {
+    position: static;
+    transform: none;
+    margin-top: 1rem;
+    justify-content: center;
   }
 }
 
