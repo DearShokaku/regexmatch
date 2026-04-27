@@ -104,6 +104,8 @@ const isTimedOut = ref(false)
 let debounceTimer: number | null = null
 let regexWorker: Worker | null = null
 let currentRequestId: string | null = null
+let workerTimeoutTimer: number | null = null
+let requestStartTime: number = 0
 
 function generateRequestId(): string {
   return `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
@@ -125,20 +127,16 @@ function initWorker() {
     })
     
     regexWorker.onmessage = (e: MessageEvent) => {
-      const { id, success, error, results, totalMatches: count, executionTime, timedOut } = e.data
+      const { id, success, error, results, totalMatches: count, executionTime } = e.data
       
       if (id !== currentRequestId) {
         return
       }
       
+      clearWorkerTimeout()
       isProcessing.value = false
       
-      if (timedOut) {
-        isTimedOut.value = true
-        regexError.value = error || '正则匹配超时'
-        matchResults.value = []
-        totalMatches.value = 0
-      } else if (!success) {
+      if (!success) {
         regexError.value = error || '未知错误'
         matchResults.value = []
         totalMatches.value = 0
@@ -154,6 +152,7 @@ function initWorker() {
     
     regexWorker.onerror = (error) => {
       console.error('Worker error:', error)
+      clearWorkerTimeout()
       isProcessing.value = false
       regexError.value = 'Worker 内部错误'
     }
@@ -164,6 +163,7 @@ function initWorker() {
 }
 
 function terminateWorker() {
+  clearWorkerTimeout()
   if (regexWorker) {
     regexWorker.terminate()
     regexWorker = null
@@ -174,6 +174,28 @@ function terminateWorker() {
   }
 }
 
+function clearWorkerTimeout() {
+  if (workerTimeoutTimer !== null) {
+    clearTimeout(workerTimeoutTimer)
+    workerTimeoutTimer = null
+  }
+}
+
+function handleWorkerTimeout() {
+  if (!currentRequestId) return
+  
+  console.warn('Regex execution timed out, terminating worker...')
+  
+  terminateWorker()
+  
+  isProcessing.value = false
+  isTimedOut.value = true
+  regexError.value = `正则匹配超时，已强制终止（超时限制: ${TIMEOUT_MS / 1000}秒）`
+  performanceTime.value = TIMEOUT_MS
+  
+  initWorker()
+}
+
 function executeRegex() {
   if (!regexWorker) {
     initWorker()
@@ -181,6 +203,7 @@ function executeRegex() {
   }
 
   if (!regexPattern.value) {
+    clearWorkerTimeout()
     matchResults.value = []
     totalMatches.value = 0
     performanceTime.value = 0
@@ -190,18 +213,22 @@ function executeRegex() {
     return
   }
 
+  clearWorkerTimeout()
+  
   isProcessing.value = true
   regexError.value = null
   isTimedOut.value = false
   
   currentRequestId = generateRequestId()
+  requestStartTime = performance.now()
+  
+  workerTimeoutTimer = window.setTimeout(handleWorkerTimeout, TIMEOUT_MS)
   
   regexWorker.postMessage({
     id: currentRequestId,
     pattern: regexPattern.value,
     flags: flagString.value,
-    text: testText.value,
-    timeout: TIMEOUT_MS
+    text: testText.value
   })
 }
 

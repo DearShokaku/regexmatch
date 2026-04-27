@@ -3,7 +3,6 @@ interface RegexRequest {
   pattern: string
   flags: string
   text: string
-  timeout: number
 }
 
 interface MatchGroup {
@@ -25,13 +24,12 @@ interface RegexResponse {
   results?: MatchResult[]
   totalMatches?: number
   executionTime?: number
-  timedOut?: boolean
 }
 
 let isProcessing = false
 
 self.onmessage = function (e: MessageEvent<RegexRequest>) {
-  const { id, pattern, flags, text, timeout } = e.data
+  const { id, pattern, flags, text } = e.data
   
   if (isProcessing) {
     self.postMessage({
@@ -45,23 +43,9 @@ self.onmessage = function (e: MessageEvent<RegexRequest>) {
   isProcessing = true
 
   const startTime = performance.now()
-  let timedOut = false
   let results: MatchResult[] = []
   let totalMatches = 0
   let errorMessage: string | undefined
-
-  const timeoutId = setTimeout(() => {
-    timedOut = true
-    isProcessing = false
-    const endTime = performance.now()
-    self.postMessage({
-      id,
-      success: false,
-      timedOut: true,
-      error: `Regex execution timed out after ${timeout}ms`,
-      executionTime: endTime - startTime
-    } as RegexResponse)
-  }, timeout)
 
   try {
     const regex = new RegExp(pattern, flags)
@@ -70,8 +54,6 @@ self.onmessage = function (e: MessageEvent<RegexRequest>) {
 
     if (flags.includes('g')) {
       while ((match = regex.exec(text)) !== null) {
-        if (timedOut) break
-        
         count++
         
         const groups: MatchGroup[] = []
@@ -117,7 +99,7 @@ self.onmessage = function (e: MessageEvent<RegexRequest>) {
       }
     } else {
       match = regex.exec(text)
-      if (match && !timedOut) {
+      if (match) {
         count = 1
         
         const groups: MatchGroup[] = []
@@ -166,28 +148,25 @@ self.onmessage = function (e: MessageEvent<RegexRequest>) {
       errorMessage = '正则表达式语法错误'
     }
   } finally {
-    clearTimeout(timeoutId)
     isProcessing = false
   }
 
   const endTime = performance.now()
   
-  if (!timedOut) {
-    if (errorMessage) {
-      self.postMessage({
-        id,
-        success: false,
-        error: errorMessage,
-        executionTime: endTime - startTime
-      } as RegexResponse)
-    } else {
-      self.postMessage({
-        id,
-        success: true,
-        results,
-        totalMatches,
-        executionTime: endTime - startTime
-      } as RegexResponse)
-    }
+  if (errorMessage) {
+    self.postMessage({
+      id,
+      success: false,
+      error: errorMessage,
+      executionTime: endTime - startTime
+    } as RegexResponse)
+  } else {
+    self.postMessage({
+      id,
+      success: true,
+      results,
+      totalMatches,
+      executionTime: endTime - startTime
+    } as RegexResponse)
   }
 }
